@@ -43,7 +43,7 @@ _STEP_HEAD_SCALED = 32
 _STEP_BODY_SCALED = 26
 _BOTTOM_Q = 36
 _START_Y = 22
-_DEFAULT_EXTEND = 150
+_DEFAULT_EXTEND = 32
 _MAX_JOB = 7919
 
 # ZPL font commands
@@ -755,6 +755,7 @@ def _run_stdin(
             _send_bytes(job, device, dry_run, verbose)
 
     _IDLE_TIMEOUT = 5.0
+    _MAX_BUFFER_LINES = 15
 
     # Tight ZPL margins for seamless tiling on continuous receipt
     _TIGHT_START_Y = 0
@@ -785,6 +786,8 @@ def _run_stdin(
                 if line:
                     buffer.append(line)
                     last_line_time = time.monotonic()
+                    if len(buffer) >= _MAX_BUFFER_LINES:
+                        _flush_buffer()
         elif buffer:
             _flush_buffer()
     # Extend at EOF
