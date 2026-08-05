@@ -135,6 +135,8 @@ def _build_zpl_job(
     width_dots: int,
     font_mode: str,
     ll: int,
+    start_y: int = _START_Y,
+    bottom_q: int = _BOTTOM_Q,
 ) -> bytes:
     """Build a single ZPL job from (text, is_heading) pairs."""
     parts: list[str] = []
@@ -145,9 +147,8 @@ def _build_zpl_job(
     parts.append(f"^LL{ll}")
     parts.append("^LH0,0")
     parts.append("^CI28")
-    parts.append("^POI")
 
-    y = _START_Y
+    y = start_y
 
     if font_mode == "mono":
         head_font = _FONT_HEAD_MONO
@@ -181,22 +182,22 @@ def _build_zpl_job(
 
         wrapped = _wrap_line(stripped, char_dots, width_dots, indent)
         for piece_text, piece_indent in wrapped:
-            parts.append(f"^FO{_X0 + piece_indent},{y}{font}^FH^FD{_escape_field(piece_text)}^FS")
+            parts.append(f"^FO{_X0 + piece_indent},{y}{font}^FD{_escape_field(piece_text)}^FS")
             y += step
 
     # Bottom quiet zone
-    y += _BOTTOM_Q
+    y += bottom_q
 
     parts.append("^PQ1,0,1,Y")
     parts.append("^XZ")
 
-    return ("\n".join(parts) + "\n").encode("ascii", errors="backslashreplace")
+    return ("\r\n".join(parts) + "\r\n").encode("ascii", errors="backslashreplace")
 
 
 def _build_extend_job(extend_dots: int, width_dots: int) -> bytes:
     """Build a ZPL job that advances media forward by extend_dots."""
     ll = min(extend_dots + _START_Y + _BOTTOM_Q, 32000)
-    return _build_zpl_job([], width_dots, "mono", ll)
+    return _build_zpl_job([("_", False)], width_dots, "mono", ll)
 
 
 def _build_init_job(width_dots: int, darkness: int) -> bytes:
@@ -204,15 +205,15 @@ def _build_init_job(width_dots: int, darkness: int) -> bytes:
     parts = [
         "^XA",
         "^MNN",
-        f"^PW{width_dots}",
         "^MTD",
-        f"^MD{darkness}",
+        f"^PW{width_dots}",
+        "^LL1",
+        f"~SD{darkness}",
         "^CI28",
-        "^POI",
         "^PQ1,0,1,Y",
         "^XZ",
     ]
-    return ("\n".join(parts) + "\n").encode("ascii")
+    return ("\r\n".join(parts) + "\r\n").encode("ascii")
 
 
 def _build_separator(width_dots: int) -> bytes:
@@ -387,6 +388,9 @@ def _run_watch(
 
     # Track whether we are in a write session
     in_session = False
+    # Close-cooldown: if writer closes, wait this many seconds before ending session
+    _CLOSE_COOLDOWN = 3.0
+    _last_close: float = 0.0
     # Partial line buffer
     part: list[str] = []
 
@@ -517,6 +521,17 @@ def _run_watch(
             ("----------------", False),
         ]
 
+    def _end_session_if_expired() -> None:
+        nonlocal in_session, _last_close
+        if not in_session:
+            return
+        if _last_close > 0 and (time.monotonic() - _last_close) >= _CLOSE_COOLDOWN:
+            _send_extend(extend_dots, width_dots, device, dry_run, verbose)
+            in_session = False
+            _last_close = 0.0
+            if verbose:
+                sys.stderr.write("[close] cooldown expired, session ended\n")
+
     # Process any content already pending (non-blocking read) but reset offset
     # so we only print NEW content (what's already on disk is "old")
     # Actually, on start, offset already points to where we left off.
@@ -540,6 +555,10 @@ def _run_watch(
             if verbose:
                 sys.stderr.write("[once] flushed and extended\n")
         return
+
+    if in_session and _last_close > 0:
+        if verbose:
+            sys.stderr.write("[init] resuming session within cooldown\n")
 
     # Main event loop
     running = True
@@ -594,21 +613,24 @@ def _run_watch(
                     continue
 
                 if had_modify:
-                    if not in_session:
+                    recently_closed = _last_close > 0 and (time.monotonic() - _last_close) < _CLOSE_COOLDOWN
+                    if not in_session and not recently_closed:
                         _on_new_session()
+                    elif recently_closed:
+                        in_session = True
                     text = _read_new_content()
                     if text:
                         _print_text(text)
 
                 if had_close_write:
                     _flush()
-                    _send_extend(extend_dots, width_dots, device, dry_run, verbose)
-                    in_session = False
+                    _last_close = time.monotonic()
                     if verbose:
-                        sys.stderr.write("[close] flushed and extended\n")
+                        sys.stderr.write("[close] cooldown started\n")
             else:
-                # Timeout — check for truncation
-                if _is_new_session():
+                # Timeout — check for cooldown expiry and truncation
+                _end_session_if_expired()
+                if _is_new_session() and not in_session:
                     _flush()
                     _send_extend(extend_dots, width_dots, device, dry_run, verbose)
                     _on_truncation()
@@ -677,24 +699,40 @@ def _run_stdin(
     dry_run: bool,
 ) -> None:
     """Read lines from stdin, wrap and print."""
-    lines_read: list[str] = []
 
-    def _print_and_reset():
-        nonlocal lines_read
-        if not lines_read:
+    # Init setup
+    init_job = _build_init_job(width_dots, dryness)
+    _send_bytes(init_job, device, dry_run, verbose)
+    if verbose:
+        sys.stderr.write("[stdin] init sent\n")
+
+    # Retract
+    _send_retract(retract_dots, retract_cmd, device, dry_run, verbose)
+
+    # Non-blocking stdin for batching with timeout
+    stdin_fd = sys.stdin.fileno()
+    os.set_blocking(stdin_fd, False)
+    buf = b""
+    buffer: list[str] = []
+    last_line_time = time.monotonic()
+
+    def _flush_buffer():
+        nonlocal buffer
+        if not buffer:
             return
-        items: list[tuple[str, bool]] = [(ln, False) for ln in lines_read]
-        lines_read.clear()
+        items: list[tuple[str, bool]] = [(ln, False) for ln in buffer]
+        buffer.clear()
+
+        if font == "mono":
+            cd = _CHAR_MONO_BODY
+            s = _STEP_BODY_MONO
+        else:
+            cd = _CHAR_SCALED
+            s = _STEP_BODY_SCALED
         while items:
-            y = _START_Y
             batch: list[tuple[str, bool]] = []
+            y = _TIGHT_START_Y
             for text, is_h in items:
-                if font == "mono":
-                    cd = _CHAR_MONO_BODY
-                    s = _STEP_BODY_MONO
-                else:
-                    cd = _CHAR_SCALED
-                    s = _STEP_BODY_SCALED
                 indent = 0
                 for ch in _expand_tabs(text):
                     if ch == " ":
@@ -703,7 +741,7 @@ def _run_stdin(
                         break
                 wrapped = _wrap_line(text.lstrip(" "), cd, width_dots, indent)
                 needed = len(wrapped) * s
-                if y + needed > max_job - _BOTTOM_Q and batch:
+                if y + needed > max_job - _TIGHT_BOTTOM_Q and batch:
                     break
                 y += needed
                 batch.append((text, is_h))
@@ -712,23 +750,46 @@ def _run_stdin(
                 items = items[1:]
             else:
                 items = items[len(batch):]
-            ll = y + _BOTTOM_Q
-            job = _build_zpl_job(batch, width_dots, font, ll)
+            ll = y + _TIGHT_BOTTOM_Q
+            job = _build_zpl_job(batch, width_dots, font, ll, start_y=_TIGHT_START_Y, bottom_q=_TIGHT_BOTTOM_Q)
             _send_bytes(job, device, dry_run, verbose)
 
-    for line in sys.stdin:
-        line = line.rstrip("\n\r")
-        if line:
-            lines_read.append(line)
-        else:
-            # Empty line — print accumulated
-            _print_and_reset()
+    _IDLE_TIMEOUT = 5.0
 
-    if lines_read:
-        _print_and_reset()
+    # Tight ZPL margins for seamless tiling on continuous receipt
+    _TIGHT_START_Y = 0
+    _TIGHT_BOTTOM_Q = 4
 
+    while True:
+        elapsed = time.monotonic() - last_line_time
+        wait = max(0.05, _IDLE_TIMEOUT - elapsed) if buffer else None
+        try:
+            r, _, _ = select.select([stdin_fd], [], [], wait)
+        except (ValueError, OSError):
+            _flush_buffer()
+            break
+        if stdin_fd in r:
+            try:
+                raw = os.read(stdin_fd, 4096)
+            except OSError:
+                _flush_buffer()
+                break
+            if not raw:
+                _flush_buffer()
+                break
+            buf += raw
+            # Split complete lines from buffer
+            while b"\n" in buf:
+                line_b, buf = buf.split(b"\n", 1)
+                line = line_b.decode("utf-8", errors="replace").rstrip("\r")
+                if line:
+                    buffer.append(line)
+                    last_line_time = time.monotonic()
+        elif buffer:
+            _flush_buffer()
     # Extend at EOF
-    _send_extend(extend_dots, width_dots, device, dry_run, verbose)
+    if extend_dots > 0:
+        _send_extend(extend_dots, width_dots, device, dry_run, verbose)
     if verbose:
         sys.stderr.write("[stdin] EOF, extended\n")
 
@@ -821,21 +882,26 @@ def main() -> None:
         _send_bytes(job, device, args.dry_run, args.verbose)
         return
 
-    # Stdin mode
-    if args.stdin:
-        _run_stdin(
-            device=device,
-            width_dots=width_dots,
-            font=args.font,
-            extend_dots=args.extend_dots,
-            retract_dots=retract_dots,
-            retract_cmd=retract_cmd,
-            dryness=args.darkness,
-            max_job=args.max_job_length,
-            verbose=args.verbose,
-            dry_run=args.dry_run,
-        )
-        return
+    # Stdin mode: auto-detect when stdin is a pipe, or --stdin flag
+    if args.stdin or not sys.stdin.isatty():
+        if not args.stdin and args.file:
+            pass  # --file explicitly given, skip stdin
+        else:
+            if args.verbose:
+                sys.stderr.write("[stdin] pipe mode\n")
+            _run_stdin(
+                device=device,
+                width_dots=width_dots,
+                font=args.font,
+                extend_dots=args.extend_dots,
+                retract_dots=retract_dots,
+                retract_cmd=retract_cmd,
+                dryness=args.darkness,
+                max_job=args.max_job_length,
+                verbose=args.verbose,
+                dry_run=args.dry_run,
+            )
+            return
 
     datapath = Path(args.file if args.file else "print.log").expanduser().resolve()
     statepath = Path(args.state) if args.state else datapath.with_suffix(datapath.suffix + ".offset")
