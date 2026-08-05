@@ -395,9 +395,13 @@ def _run_watch(
             statepath.write_text(str(offset))
 
     def _print_lines(lines: list[str], heading: bool = False) -> None:
+        nonlocal pending_separator
         if not lines:
             return
         items: list[tuple[str, bool]] = [(ln, heading) for ln in lines]
+        if pending_separator[0]:
+            items = _sep_lines() + items
+            pending_separator[0] = False
         while items:
             y = _START_Y
             batch: list[tuple[str, bool]] = []
@@ -490,10 +494,9 @@ def _run_watch(
         if retract_dots > 0:
             _send_retract(retract_dots, retract_cmd, device, dry_run, verbose)
         if not no_separator:
-            sep = _build_separator(width_dots)
-            _send_bytes(sep, device, dry_run, verbose)
+            pending_separator[0] = True
             if verbose:
-                sys.stderr.write("[session] separator printed\n")
+                sys.stderr.write("[session] separator queued\n")
         in_session = True
 
     def _on_truncation() -> None:
@@ -502,6 +505,17 @@ def _run_watch(
             sys.stderr.write("[truncation] file truncated, resetting offset\n")
         offset = 0
         _save_offset()
+
+    # Flag: prepend separator to next printed content
+    pending_separator: list[bool] = [False]
+
+    def _sep_lines() -> list[tuple[str, bool]]:
+        ts = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+        return [
+            ("----------------", False),
+            (ts, False),
+            ("----------------", False),
+        ]
 
     # Process any content already pending (non-blocking read) but reset offset
     # so we only print NEW content (what's already on disk is "old")
