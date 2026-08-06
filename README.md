@@ -6,8 +6,9 @@
 { echo "\$ git log --oneline"; git log --oneline; } | python3 log_to_hardcopy.py
 ```
 
-Pipe text to a Zebra GK420d receipt printer — every line prints live as it
-arrives, with automatic batching and a tear-off tail.
+Pipe terminal output to a Zebra GK420d receipt printer — every line prints
+live as it arrives, with automatic batching and a tear-off tail. By default
+input is also echoed to stdout so log messages still appear on the console.
 
 ```
 tail -f /var/log/app.log | python3 log_to_hardcopy.py
@@ -27,16 +28,14 @@ echo "hello" | python3 log_to_hardcopy.py
 # Print a test line
 echo "hello world" | python3 log_to_hardcopy.py
 
-# Follow a log file
-tail -f app.log | python3 log_to_hardcopy.py --verbose
+# Echo hidden, verbose printer logs
+echo "hello" | python3 log_to_hardcopy.py --no-echo --verbose
 
 # Docker container logs to paper
 docker logs -f myapp 2>&1 | python3 log_to_hardcopy.py
 ```
 
 ## How it works
-
-### Pipe mode (default)
 
 When stdin is piped in, the script reads lines as they arrive. Lines are
 buffered and printed in batches — flushing when either condition is met:
@@ -46,11 +45,7 @@ buffered and printed in batches — flushing when either condition is met:
 
 Each batch is one ZPL job. At EOF a tail is extended for tear-off.
 
-### File watch mode (`--file`)
-
-Watches a log file via inotify (ctypes, zero-dependency) with polling fallback.
-New content is printed as it's written. Offset is persisted in a sidecar
-`.offset` file so restarts resume where they left off.
+Every line is also echoed to stdout as it arrives (disable with `--no-echo`).
 
 ### Printer behavior
 
@@ -63,22 +58,18 @@ forward feed.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--file PATH` | — | Watch a log file instead of stdin |
 | `-d, --device PATH` | auto | Raw USB device (e.g. `/dev/usb/lp0`) |
-| `--dry-run` | off | Print ZPL to stdout, don't send to printer |
-| `--stdin` | auto | Force pipe mode |
+| `--dry-run` | off | Disable printer output; run identically otherwise |
+| `--debug` | off | Write ZPL jobs to stdout instead of the printer |
+| `--no-echo` | off | Don't echo stdin lines to stdout |
 | `--extend-dots N` | 32 | Forward feed at EOF for tear-off (dots) |
 | `--width-dots N` | 447 | Print width in dots |
 | `--font mono\|scaled` | mono | Bitmap fonts F/D or proportional Font 0 |
 | `--darkness N` | 15 | Print darkness (`~SD`) |
 | `--retract-dots N` | 0 | Reverse-feed on new session (needs `--retract-cmd`) |
 | `--retract-cmd RAW` | — | Raw byte sequence for reverse feed (`{n}` = dots) |
-| `--no-separator` | off | Skip session separator in file-watch mode |
-| `--state PATH` | auto | Offset persistence sidecar |
-| `--init-only` | — | Send printer setup and exit |
-| `--once` | — | Print unprinted content from watched file and exit |
 | `--max-job-length N` | 7919 | Max dots per ZPL job before splitting |
-| `--poll-interval S` | 1.0 | Fallback poll interval for file watch |
+| `--init-only` | — | Send printer setup and exit |
 | `--verbose` | off | Log events to stderr |
 | `--printers` | — | List USB printer devices and exit |
 
@@ -94,8 +85,14 @@ make test 2>&1 | python3 log_to_hardcopy.py --font scaled
 # Live server log, no extend at end
 tail -f /var/log/nginx/access.log | python3 log_to_hardcopy.py --extend-dots 0
 
-# Dry-run: see ZPL without printing
+# Silent on the console (no echo)
+echo "test" | python3 log_to_hardcopy.py --no-echo
+
+# Dry-run: no output to printer, stdin still echoed
 echo "test" | python3 log_to_hardcopy.py --dry-run
+
+# Debug: see ZPL jobs on stdout instead of printing
+echo "test" | python3 log_to_hardcopy.py --debug
 
 # Explicit device
 echo "test" | python3 log_to_hardcopy.py -d /dev/usb/lp0
