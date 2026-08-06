@@ -1,5 +1,11 @@
 # LogToHardCopy
 
+![demo receipt](demo.jpeg)
+
+```
+{ echo "\$ git log --oneline"; git log --oneline; } | python3 log_to_hardcopy.py
+```
+
 Pipe text to a Zebra GK420d receipt printer — every line prints live as it
 arrives, with automatic batching and a tear-off tail.
 
